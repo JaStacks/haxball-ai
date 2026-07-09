@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Python deps
+        run: uv sync --extra dev
+
+      - name: Install Node deps
+        run: npm install
+
+      - name: Pytest
+        run: uv run pytest tests/ -q --ignore=tests/test_obs_parity.py
+
+      - name: Obs parity (Node + Python)
+        run: uv run pytest tests/test_obs_parity.py -q

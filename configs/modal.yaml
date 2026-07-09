@@ -1,0 +1,9 @@
+app_name: haxball-ai-training
+volume_name: haxball-ai-checkpoints
+python_version: "3.12"
+timeout_seconds: 10800
+default_iters: 600
+schedule_cron: "0 6 * * *"
+promote_on_improve: true
+# Soften promotion bar each eval (~0.3%/eval) so a fluke high net can't freeze latest.
+promote_bar_decay: 0.997

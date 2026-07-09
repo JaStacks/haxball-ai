@@ -1,0 +1,20 @@
+{
+  "name": "haxball-ai-runtime",
+  "version": "0.1.0",
+  "description": "Dual-browser HaxBall AI runtime (host + player + bridge)",
+  "private": true,
+  "scripts": {
+    "bridge": "node runtime/bridge.js",
+    "host": "node runtime/host/host.js",
+    "player": "node runtime/player/player.js",
+    "deploy": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy.ps1",
+    "deploy:run": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy.ps1 -Run",
+    "train": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/train.ps1",
+    "train:local": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/train.ps1 -Local",
+    "train:finetune": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/train.ps1 -FineTune"
+  },
+  "dependencies": {
+    "puppeteer": "^22.6.0",
+    "ws": "^8.16.0"
+  }
+}
