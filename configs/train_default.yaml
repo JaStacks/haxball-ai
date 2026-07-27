@@ -20,22 +20,23 @@ depth: 2
 kick_values: 2
 stadium: classic
 goal_x: 370
-# Opponents: more pressure (chase) + more self-play, less parked goalie
+# Opponents: chase pressure + idle foes (forces initiating) + self-play
 chase_opponent_frac: 0.25
-goalie_opponent_frac: 0.20
-idle_opponent_frac: 0.0
-pool_opponent_frac: 0.55
-# Rewards: keep finishing signal, restore some defend pressure for human pressure
-defend_reward_coef: 0.14
-attack_reward_coef: 0.18
-finish_reward_coef: 0.25
-kick_finish_reward_coef: 0.35
-territory_reward_coef: 0.12
-# Penalize standing still when far from the ball (prevents "AFK policy" collapse).
-stall_penalty_coef: 0.03
+goalie_opponent_frac: 0.15
+idle_opponent_frac: 0.20
+pool_opponent_frac: 0.40
+# Stronger shaping for chase / carry / finish / kick timing
+defend_reward_coef: 0.16
+attack_reward_coef: 0.24
+finish_reward_coef: 0.32
+kick_finish_reward_coef: 0.45
+territory_reward_coef: 0.16
+approach_reward_coef: 0.14
+ball_progress_reward_coef: 0.12
+stall_penalty_coef: 0.10
 # Promote models that handle both pressure and finishing
 eval_opponent: mix
 eval_mix_goalie_weight: 0.45
 eval_mix_chase_weight: 0.55
 eval_mix_repeats: 2
-default_iters: 800
+default_iters: 1200

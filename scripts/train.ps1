@@ -80,6 +80,8 @@ if ($iterArg -gt 0) { $modalArgs += @("--iters", $iterArg) }
 if ($NoResume) { $modalArgs += @("--no-resume") }
 
 Write-Host "Training on Modal..."
+$env:PYTHONIOENCODING = "utf-8"
+$env:PYTHONUTF8 = "1"
 python -m modal run @modalArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

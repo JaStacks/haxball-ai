@@ -11,11 +11,14 @@ import torch
 import torch.nn as nn
 from torch.distributions import Categorical
 
+from training.approach_weight import approach_rewards_batch, freeze_penalties_batch
 from training.attack_weight import attack_rewards_batch
+from training.ball_progress_weight import ball_progress_rewards_batch
 from training.defend_weight import defend_rewards_batch
 from training.finish_weight import finish_rewards_batch, kick_finish_rewards_batch
 from training.territory_weight import territory_rewards_batch
 from haxballgym import make_default_env
+from haxballgym.state import RED as ENGINE_RED
 
 DEVICE = torch.device("cpu")
 
@@ -43,15 +46,17 @@ class TrainConfig:
     stadium: str = "classic"
     goal_x: float = 370.0
     chase_opponent_frac: float = 0.25
-    goalie_opponent_frac: float = 0.20
-    idle_opponent_frac: float = 0.0
-    pool_opponent_frac: float = 0.55
-    defend_reward_coef: float = 0.14
-    attack_reward_coef: float = 0.18
-    finish_reward_coef: float = 0.25
-    kick_finish_reward_coef: float = 0.35
-    territory_reward_coef: float = 0.12
-    stall_penalty_coef: float = 0.03
+    goalie_opponent_frac: float = 0.15
+    idle_opponent_frac: float = 0.20
+    pool_opponent_frac: float = 0.40
+    defend_reward_coef: float = 0.16
+    attack_reward_coef: float = 0.24
+    finish_reward_coef: float = 0.32
+    kick_finish_reward_coef: float = 0.45
+    territory_reward_coef: float = 0.16
+    approach_reward_coef: float = 0.14
+    ball_progress_reward_coef: float = 0.12
+    stall_penalty_coef: float = 0.10
     # Evaluation / promotion metric. "mix" uses a weighted goalie+chase composite.
     eval_opponent: str = "mix"
     eval_mix_goalie_weight: float = 0.45
@@ -100,12 +105,21 @@ def _discrete_dir(delta: np.ndarray) -> np.ndarray:
     return np.sign(delta).astype(np.int64) + 1
 
 
+def _policy_frame_delta(state, world_delta: np.ndarray) -> np.ndarray:
+    """Map world-frame deltas into DefaultObs policy frame (blue x mirrored)."""
+    out = np.asarray(world_delta, dtype=np.float64).copy()
+    sx = np.where(state.team == ENGINE_RED, 1.0, -1.0)
+    out[..., 0] *= sx
+    return out
+
+
 def chase_action(state, n_envs: int) -> np.ndarray:
     """Return (n_envs, n_players, 3) chase-the-ball actions for all players."""
-    d = state.ball_pos[:, None, :] - state.player_pos
+    d_world = state.ball_pos[:, None, :] - state.player_pos
+    d = _policy_frame_delta(state, d_world)
     dx = _discrete_dir(d[..., 0])
     dy = _discrete_dir(d[..., 1])
-    kick = (np.linalg.norm(d, axis=-1) < 30).astype(np.int64)
+    kick = (np.linalg.norm(d_world, axis=-1) < 30).astype(np.int64)
     return np.stack([dx, dy, kick], -1)
 
 
@@ -134,7 +148,8 @@ def goalie_action(state, n_envs: int, goal_x: float = 370.0) -> np.ndarray:
         targets[:, pi, 0] = np.where(threatened, tx_threat, tx_home)
         targets[:, pi, 1] = np.where(threatened, ty_threat, ty_home)
 
-    d = targets - players
+    d_world = targets - players
+    d = _policy_frame_delta(state, d_world)
     dx = _discrete_dir(d[..., 0])
     dy = _discrete_dir(d[..., 1])
     ball_d = state.ball_pos[:, None, :] - players
@@ -358,6 +373,9 @@ def train_ppo(
             rng, cfg.n_envs, cfg.chase_opponent_frac, cfg.goalie_opponent_frac, cfg.idle_opponent_frac
         )
 
+        prev_ball = env.prev_state.ball_pos.copy()
+        prev_learners = env.prev_state.player_pos[np.arange(cfg.n_envs), learner_side].copy()
+
         for t in range(cfg.t):
             o = torch.as_tensor(obs, dtype=torch.float32, device=DEVICE)
             with torch.no_grad():
@@ -388,12 +406,15 @@ def train_ppo(
                 or cfg.finish_reward_coef > 0
                 or cfg.kick_finish_reward_coef > 0
                 or cfg.territory_reward_coef > 0
+                or cfg.approach_reward_coef > 0
+                or cfg.ball_progress_reward_coef > 0
                 or cfg.stall_penalty_coef > 0
             ):
                 st = env.prev_state
                 l_players = st.player_pos[np.arange(cfg.n_envs), learner_side]
                 opp_players = st.player_pos[np.arange(cfg.n_envs), 1 - learner_side]
                 attacking_red = learner_side == 0
+                learner_bins = bins.cpu().numpy()
                 if cfg.defend_reward_coef > 0:
                     dr = defend_rewards_batch(
                         st.ball_pos,
@@ -420,7 +441,7 @@ def train_ppo(
                     )
                     learner_rew = learner_rew + cfg.finish_reward_coef * fr
                 if cfg.kick_finish_reward_coef > 0:
-                    learner_kick = bins[:, 2].numpy()
+                    learner_kick = learner_bins[:, 2]
                     kfr = kick_finish_rewards_batch(
                         st.ball_pos,
                         l_players,
@@ -433,19 +454,39 @@ def train_ppo(
                 if cfg.territory_reward_coef > 0:
                     tr = territory_rewards_batch(st.ball_pos, attacking_red)
                     learner_rew = learner_rew + cfg.territory_reward_coef * tr
+                if cfg.approach_reward_coef > 0:
+                    ar_app = approach_rewards_batch(
+                        st.ball_pos,
+                        l_players,
+                        learner_bins,
+                        attacking_red,
+                        prev_learner_pos=prev_learners,
+                    )
+                    learner_rew = learner_rew + cfg.approach_reward_coef * ar_app
+                if cfg.ball_progress_reward_coef > 0:
+                    bpr = ball_progress_rewards_batch(
+                        st.ball_pos,
+                        prev_ball,
+                        l_players,
+                        attacking_red,
+                        cfg.goal_x,
+                    )
+                    learner_rew = learner_rew + cfg.ball_progress_reward_coef * bpr
                 if cfg.stall_penalty_coef > 0:
-                    # Penalize idling (dx=0,dy=0) when far from the ball.
-                    # This discourages the "stand still forever" local optimum that looks horrible live.
-                    # bins: (b,3) where b = n_envs
-                    idle = (bins[:, 0].cpu().numpy() == 1) & (bins[:, 1].cpu().numpy() == 1)
-                    dx = st.ball_pos[:, 0] - l_players[:, 0]
-                    dy = st.ball_pos[:, 1] - l_players[:, 1]
-                    dist = np.hypot(dx, dy)
-                    far = dist > 70.0
-                    penalty = (idle & far).astype(np.float64)
+                    # Penalize idling far from the ball OR freezing on it without kicking.
+                    penalty = freeze_penalties_batch(st.ball_pos, l_players, learner_bins)
                     learner_rew = learner_rew - cfg.stall_penalty_coef * penalty
             s["rew"][t] = torch.as_tensor(learner_rew)
             s["done"][t] = torch.as_tensor(done[learner_pos])
+            prev_ball = env.prev_state.ball_pos.copy()
+            prev_learners = env.prev_state.player_pos[np.arange(cfg.n_envs), learner_side].copy()
+            # After a reset, progress vs the previous episode's last state is meaningless.
+            reset_envs = (term | trunc).astype(bool)
+            if reset_envs.any():
+                prev_ball[reset_envs] = env.prev_state.ball_pos[reset_envs]
+                prev_learners[reset_envs] = env.prev_state.player_pos[
+                    np.arange(cfg.n_envs)[reset_envs], learner_side[reset_envs]
+                ]
 
         if it % cfg.snapshot_every == 0:
             pool.append(snapshot())

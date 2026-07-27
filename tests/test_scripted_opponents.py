@@ -30,6 +30,21 @@ def test_scripted_action_shapes():
     assert np.all(idle[..., 0] == 1) and np.all(idle[..., 1] == 1) and np.all(idle[..., 2] == 0)
 
 
+def test_chase_moves_toward_ball_in_world_both_sides():
+    """Policy-frame chase must un-mirror to world motion toward the ball for blue too."""
+    from haxballgym.state import RED
+
+    env = make_default_env(4, 1, 1)
+    env.reset()
+    state = env.prev_state
+    chase = chase_action(state, 4)
+    mirror = np.where(state.team == RED, 1, -1)
+    world_dx = (chase[..., 0] - 1) * mirror
+    want = np.sign(state.ball_pos[:, None, 0] - state.player_pos[..., 0])
+    # At kickoff, both sides should move toward midfield (nonzero want).
+    assert np.all(world_dx[want != 0] == want[want != 0])
+
+
 def test_opponent_mix_partitions():
     rng = np.random.default_rng(0)
     chase, goalie, idle = sample_scripted_opponents(rng, 10_000, 0.3, 0.4, 0.2)

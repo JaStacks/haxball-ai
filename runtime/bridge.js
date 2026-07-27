@@ -18,6 +18,11 @@ const { act, loadPolicy, watchPolicy } = require("./policy");
 const { LiveRecorder } = require("./recorder");
 const { scoreTickRewards } = require("./rewards");
 const { TickStoreClient } = require("./tick_store_client");
+const { applyPlayAssist, resetPlayState } = require("./play_assist");
+const { applyChaseAssist } = require("./chase_assist");
+const { applyFinishAssist } = require("./finish_assist");
+const { applyOwnGoalGuard } = require("./own_goal_guard");
+const { applyActionGuards } = require("./action_guards");
 
 function loadEnv() {
   const envPath = path.join(__dirname, "..", ".env");
@@ -49,6 +54,11 @@ const CONFIG = {
   // Helps sampled policies feel less jittery. 0/1 disables.
   actionHoldTicks: parseInt(process.env.ACTION_HOLD_TICKS || "0", 10),
   debug: process.env.DEBUG === "1",
+  // Assists OFF by default — raw policy only. Set PLAY_ASSIST=1 / CHASE_ASSIST=1 / FINISH_ASSIST=1 to enable.
+  playAssist: process.env.PLAY_ASSIST === "1",
+  chaseAssist: process.env.CHASE_ASSIST === "1",
+  finishAssist: process.env.FINISH_ASSIST === "1",
+  actionGuards: process.env.ACTION_GUARDS === "1",
 };
 
 let policy = null;
@@ -74,6 +84,23 @@ function actionToKeys(action, team) {
 
 function inferLocal(obs) {
   return act(obs);
+}
+
+function applyAssists(action, self, ball, opp, team, goalX, playState, guardState) {
+  let out = action;
+  if (CONFIG.playAssist) {
+    out = applyPlayAssist(out, self, ball, team, goalX, CONFIG, playState, opp);
+  } else if (CONFIG.chaseAssist) {
+    out = applyChaseAssist(out, self, ball, team, CONFIG);
+  }
+  if (CONFIG.finishAssist) {
+    out = applyFinishAssist(out, self, ball, opp, team, goalX, CONFIG);
+  }
+  out = applyOwnGoalGuard(out, self, ball, team, goalX, CONFIG);
+  if (CONFIG.actionGuards) {
+    out = applyActionGuards(out, self, ball, team, goalX, CONFIG, guardState, opp);
+  }
+  return out;
 }
 
 function inferTorch(obs, tickId) {
@@ -120,7 +147,17 @@ async function main() {
         console.log(`Reloaded policy: ${p.name || "bot"}`);
       });
       console.log(`Loaded policy: ${policy.name || "bot"}`);
-      console.log("Pure policy mode — model actions only");
+      const assists = [
+        CONFIG.playAssist && "play",
+        !CONFIG.playAssist && CONFIG.chaseAssist && "chase",
+        CONFIG.finishAssist && "finish",
+        CONFIG.actionGuards && "guards",
+      ].filter(Boolean);
+      console.log(
+        assists.length
+          ? `Assists on: ${assists.join(", ")}`
+          : "Pure policy mode — model actions only"
+      );
     } catch (e) {
       console.error("Missing runtime/policy.json — run: python -m export.export_policy");
       process.exit(1);
@@ -170,6 +207,9 @@ async function main() {
   let lastBallX = null;
   let heldAction = null;
   let holdLeft = 0;
+  const playState = {};
+  const guardState = {};
+  resetPlayState(playState);
 
   rl.on("line", async (line) => {
     let msg;
@@ -202,6 +242,8 @@ async function main() {
       lastBallX = null;
       heldAction = null;
       holdLeft = 0;
+      resetPlayState(playState);
+      Object.keys(guardState).forEach((k) => delete guardState[k]);
       recorder.onGameStart();
       if (tickStore) tickStore.onGameStart(recorder.episode);
       console.log("Game started — bot should move now.");
@@ -259,6 +301,7 @@ async function main() {
       }
 
       const goalX = (policy || loadPolicy()).goal_x || 370;
+      action = applyAssists(action, self, ball, opp, team, goalX, playState, guardState);
       const keys = actionToKeys(action, team);
       if (CONFIG.debug && ++debugTicks % 15 === 0) {
         const tbx = Math.sign(ball.x - self.x);

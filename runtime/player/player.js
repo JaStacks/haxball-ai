@@ -20,6 +20,9 @@ let held = new Set();
 let joinReady = false;
 let joinBusy = false;
 const actionQueue = [];
+/** Serialize all key updates — concurrent setKeys desyncs `held` vs real browser state. */
+let keyChain = Promise.resolve();
+let actionsSinceFocus = 0;
 
 function joinUrlFromRoomLink(url) {
   if (url.includes("play?")) return url;
@@ -74,6 +77,7 @@ async function focusGame(page, gameFrame) {
   await gameFrame.evaluate(() => {
     const canvas = document.querySelector("canvas");
     if (canvas) {
+      canvas.setAttribute("tabindex", "0");
       canvas.focus();
     }
   });
@@ -85,8 +89,31 @@ async function focusGame(page, gameFrame) {
   }
 }
 
+async function releaseAllKeys(page) {
+  for (const k of [...held]) {
+    try {
+      await page.keyboard.up(k);
+    } catch {
+      /* page may be gone */
+    }
+  }
+  held.clear();
+}
+
 async function setKeys(page, gameFrame, up, down, left, right, kick) {
   if (!page || page.isClosed() || !gameFrame) return;
+
+  // Re-focus periodically so Arrow keys reach the iframe (held Set can lie if focus was lost).
+  actionsSinceFocus += 1;
+  if (actionsSinceFocus === 1 || actionsSinceFocus % 30 === 0) {
+    try {
+      await focusGame(page, gameFrame);
+      // Force re-assert of movement keys after focus.
+      await releaseAllKeys(page);
+    } catch (e) {
+      console.error(JSON.stringify({ type: "error", message: `focus: ${e.message}` }));
+    }
+  }
 
   const kickKey = KEY_MAP.kick;
   const wantMove = new Set();
@@ -96,7 +123,7 @@ async function setKeys(page, gameFrame, up, down, left, right, kick) {
   if (right) wantMove.add(KEY_MAP.right);
 
   // Movement keys — hold between decision ticks.
-  for (const k of held) {
+  for (const k of [...held]) {
     if (k === kickKey) continue;
     if (!wantMove.has(k)) {
       await page.keyboard.up(k);
@@ -128,6 +155,7 @@ async function joinRoom(url, password) {
   joinReady = false;
   joinBusy = true;
   held.clear();
+  actionsSinceFocus = 0;
   console.error("Opening bot player browser...");
 
   const browser = await puppeteer.launch({
@@ -136,6 +164,9 @@ async function joinRoom(url, password) {
       "--no-sandbox",
       "--disable-setuid-sandbox",
       "--disable-features=WebRtcHideLocalIpsWithMdns",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      "--disable-background-timer-throttling",
     ],
     defaultViewport: { width: 1024, height: 768 },
   });
@@ -168,11 +199,7 @@ async function joinRoom(url, password) {
 async function drainActionQueue(ctx) {
   while (actionQueue.length > 0) {
     const msg = actionQueue.shift();
-    try {
-      await setKeys(ctx.page, ctx.gameFrame, msg.up, msg.down, msg.left, msg.right, msg.kick);
-    } catch (e) {
-      console.error(JSON.stringify({ type: "error", message: e.message }));
-    }
+    await setKeys(ctx.page, ctx.gameFrame, msg.up, msg.down, msg.left, msg.right, msg.kick);
   }
 }
 
@@ -180,24 +207,27 @@ async function main() {
   const rl = readline.createInterface({ input: process.stdin });
   let ctx = null;
 
-  rl.on("line", async (line) => {
-    try {
-      const msg = JSON.parse(line);
-      if (msg.type === "join") {
-        ctx = await joinRoom(msg.url, msg.password || "");
-        await drainActionQueue(ctx);
-        return;
-      }
-      if (msg.type === "action") {
-        if (!joinReady || joinBusy || !ctx) {
-          actionQueue.push(msg);
+  rl.on("line", (line) => {
+    // Do not use async handler directly — overlapping awaits desync key state.
+    keyChain = keyChain
+      .then(async () => {
+        const msg = JSON.parse(line);
+        if (msg.type === "join") {
+          ctx = await joinRoom(msg.url, msg.password || "");
+          await drainActionQueue(ctx);
           return;
         }
-        await setKeys(ctx.page, ctx.gameFrame, msg.up, msg.down, msg.left, msg.right, msg.kick);
-      }
-    } catch (e) {
-      console.error(JSON.stringify({ type: "error", message: e.message }));
-    }
+        if (msg.type === "action") {
+          if (!joinReady || joinBusy || !ctx) {
+            actionQueue.push(msg);
+            return;
+          }
+          await setKeys(ctx.page, ctx.gameFrame, msg.up, msg.down, msg.left, msg.right, msg.kick);
+        }
+      })
+      .catch((e) => {
+        console.error(JSON.stringify({ type: "error", message: e.message }));
+      });
   });
 }
 
